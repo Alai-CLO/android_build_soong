@@ -17,11 +17,14 @@ package build
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"io/ioutil"
+	"math"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"android/soong/ui/metrics"
 	"android/soong/ui/status"
@@ -186,7 +189,7 @@ var BannerVars = []string{
 	"LUNARIS_BUILD_TYPE",
 	"LUNARIS_BUILD_VARIANT",
 	"PRODUCT_SOURCE_ROOT_DIRS",
-	"AOSPA_VERSION",
+	"LUNARIS_DISPLAY_VERSION",
 	"TARGET_PRODUCT",
 	"TARGET_BUILD_VARIANT",
 	"TARGET_BUILD_APPS",
@@ -206,19 +209,100 @@ var BannerVars = []string{
 	"PRODUCT_SOONG_NAMESPACES",
 }
 
-func Banner(config Config, make_vars map[string]string) string {
-	b := &bytes.Buffer{}
+const bannerRule = "=============================================================================="
 
-	fmt.Fprintln(b, "==============================================================================")
-	fmt.Fprintln(b, "")
-	fmt.Fprintln(b, "  ██╗     ██╗   ██╗███╗   ██╗ █████╗ ██████╗ ██╗███████╗     ██████╗ ███████╗ ")
-	fmt.Fprintln(b, "  ██║     ██║   ██║████╗  ██║██╔══██╗██╔══██╗██║██╔════╝    ██╔═══██╗██╔════╝ ")
-	fmt.Fprintln(b, "  ██║     ██║   ██║██╔██╗ ██║███████║██████╔╝██║███████╗    ██║   ██║███████╗ ")
-	fmt.Fprintln(b, "  ██║     ██║   ██║██║╚██╗██║██╔══██║██╔══██╗██║╚════██║    ██║   ██║╚════██║ ")
-	fmt.Fprintln(b, "  ███████╗╚██████╔╝██║ ╚████║██║  ██║██║  ██║██║███████║    ╚██████╔╝███████║ ")
-	fmt.Fprintln(b, "  ╚══════╝ ╚═════╝ ╚═╝  ╚═══╝╚═╝  ╚═╝╚═╝  ╚═╝╚═╝╚══════╝     ╚═════╝ ╚══════  ")
-	fmt.Fprintln(b, "")
-	fmt.Fprintln(b, "==============================================================================")
+var alaiBannerLines = []string{
+	"  █████  ██      █████  ██      ██████ ██      ██████ ",
+	" ██   ██ ██     ██   ██ ██     ██      ██     ██    ██",
+	" ███████ ██     ███████ ██     ██      ██     ██    ██",
+	" ██   ██ ██     ██   ██ ██     ██      ██     ██    ██",
+	" ██   ██ ██████ ██   ██ ██      ██████ ██████  ██████ ",
+}
+
+var glacierStops = [][3]float64{
+	{226, 232, 240},
+	{147, 197, 253},
+	{96, 165, 250},
+}
+
+func lerpGlacier(t float64) (int, int, int) {
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	scaled := t * float64(len(glacierStops)-1)
+	i := int(scaled)
+	if i >= len(glacierStops)-1 {
+		i = len(glacierStops) - 2
+	}
+	f := scaled - float64(i)
+	a := glacierStops[i]
+	b := glacierStops[i+1]
+	r := int(math.Round(a[0] + (b[0]-a[0])*f))
+	g := int(math.Round(a[1] + (b[1]-a[1])*f))
+	bl := int(math.Round(a[2] + (b[2]-a[2])*f))
+	return r, g, bl
+}
+
+func formatBannerArt(progress float64, withShimmer bool) string {
+	var b strings.Builder
+	numRows := len(alaiBannerLines)
+	maxCols := 0
+	for _, line := range alaiBannerLines {
+		if n := len([]rune(line)); n > maxCols {
+			maxCols = n
+		}
+	}
+	wavePos := progress*1.45 - 0.2
+	for row, line := range alaiBannerLines {
+		runes := []rune(line)
+		for col, ch := range runes {
+			if ch == ' ' {
+				b.WriteRune(' ')
+				continue
+			}
+			u := float64(col) / math.Max(1, float64(maxCols-1))
+			r, g, bl := lerpGlacier(u*0.85 + (float64(row)/float64(numRows))*0.15)
+			if withShimmer && progress < 1 {
+				dist := math.Abs(u + float64(row)*0.06 - wavePos)
+				boost := math.Max(0, 1-dist/0.18)
+				r = min(255, int(math.Round(float64(r)+float64(255-r)*boost*0.85)))
+				g = min(255, int(math.Round(float64(g)+float64(255-g)*boost*0.85)))
+				bl = min(255, int(math.Round(float64(bl)+float64(255-bl)*boost*0.85)))
+			}
+			fmt.Fprintf(&b, "\x1b[38;2;%d;%d;%dm%c", r, g, bl, ch)
+		}
+		b.WriteString("\x1b[0m\n")
+	}
+	return b.String()
+}
+
+func canAnimateBanner(config Config, w io.Writer) bool {
+	if _, ok := config.environ.Get("NO_COLOR"); ok {
+		return false
+	}
+	if _, ok := config.environ.Get("CI"); ok {
+		return false
+	}
+	if _, ok := config.environ.Get("SOONG_NO_BANNER_ANIM"); ok {
+		return false
+	}
+	if term, ok := config.environ.Get("TERM"); !ok || term == "" || term == "dumb" {
+		return false
+	}
+	if w == nil {
+		return false
+	}
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func bannerDetails(config Config, make_vars map[string]string) string {
+	b := &bytes.Buffer{}
 	for _, name := range BannerVars {
 		if make_vars[name] != "" {
 			fmt.Fprintf(b, "%s=%s\n", name, make_vars[name])
@@ -424,6 +508,63 @@ func runMakeProductConfig(ctx Context, config Config) {
 
 	// Print the banner like make did
 	if !env.IsEnvTrue("ANDROID_QUIET_BUILD") {
-		fmt.Fprintln(ctx.Writer, Banner(config, makeVars))
+		printBanner(ctx.Writer, config, makeVars)
 	}
+}
+
+func Banner(config Config, make_vars map[string]string) string {
+	b := &bytes.Buffer{}
+	fmt.Fprintln(b, bannerRule)
+	fmt.Fprintln(b, "")
+	for _, line := range alaiBannerLines {
+		fmt.Fprintln(b, line)
+	}
+	fmt.Fprintln(b, "")
+	fmt.Fprintln(b, bannerRule)
+	b.WriteString(bannerDetails(config, make_vars))
+	return b.String()
+}
+
+func printBanner(w io.Writer, config Config, make_vars map[string]string) {
+	if !canAnimateBanner(config, w) {
+		fmt.Fprintln(w, Banner(config, make_vars))
+		return
+	}
+	const (
+		loops         = 2
+		framesPerLoop = 18
+		frameDelay    = 32 * time.Millisecond
+	)
+	totalLines := len(alaiBannerLines)
+	// Pre-allocate banner rows so scrolling never shifts the cursor mid-animation.
+	fmt.Fprintf(w, "\x1b[38;2;70;78;99m%s\x1b[0m\n\n%s\x1b[%dA\x1b[?25l",
+		bannerRule, strings.Repeat("\n", totalLines), totalLines)
+	defer fmt.Fprint(w, "\x1b[?25h")
+
+	writeFrame := func(progress float64, withShimmer bool, moveUp bool) {
+		var frame strings.Builder
+		if moveUp {
+			fmt.Fprintf(&frame, "\x1b[%dA\r", totalLines)
+		}
+		art := formatBannerArt(progress, withShimmer)
+		for _, line := range strings.Split(strings.TrimSuffix(art, "\n"), "\n") {
+			frame.WriteString(line)
+			frame.WriteString("\x1b[K\n")
+		}
+		_, _ = io.WriteString(w, frame.String())
+	}
+
+	first := true
+	for loop := 0; loop < loops; loop++ {
+		for i := 0; i < framesPerLoop; i++ {
+			progress := float64(i) / float64(framesPerLoop-1)
+			writeFrame(progress, true, !first)
+			first = false
+			time.Sleep(frameDelay)
+		}
+	}
+	// Finish on a clean static Glacier gradient frame.
+	writeFrame(1, false, true)
+	fmt.Fprintf(w, "\n\x1b[38;2;70;78;99m%s\x1b[0m\n", bannerRule)
+	fmt.Fprintln(w, bannerDetails(config, make_vars))
 }
